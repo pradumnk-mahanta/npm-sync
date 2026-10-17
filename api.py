@@ -41,21 +41,16 @@ class NPMClient:
     def _post(self, path: str, payload: Dict[str, Any]):
         url = f"{self.base_url}{path}"
         r = self.session.post(url, json=payload, timeout=self.timeout)
-        # do not always call raise_for_status here to surface json error messages
-        try:
-            r.raise_for_status()
-            return r.json()
-        except Exception:
-            return r.text or r.json()
+        if not r.ok:
+            raise RuntimeError(f"POST {path} failed ({r.status_code}): {r.text}")
+        return r.json()
 
     def _put(self, path: str, payload: Dict[str, Any]):
         url = f"{self.base_url}{path}"
         r = self.session.put(url, json=payload, timeout=self.timeout)
-        try:
-            r.raise_for_status()
-            return r.json()
-        except Exception:
-            return r.text or r.json()
+        if not r.ok:
+            raise RuntimeError(f"PUT {path} failed ({r.status_code}): {r.text}")
+        return r.json()
 
     def get_proxy_hosts(self) -> List[Dict[str, Any]]:
         # API may return object with {data: []} or an array directly. Normalize.
@@ -79,6 +74,55 @@ class NPMClient:
 
     def delete_proxy_host(self, host_id: int):
         url = f"{self.base_url}/api/nginx/proxy-hosts/{host_id}"
+        r = self.session.delete(url, timeout=self.timeout)
+        r.raise_for_status()
+        return r.text
+
+    # ── Certificate endpoints ──
+
+    def get_certificates(self) -> List[Dict[str, Any]]:
+        """GET /api/nginx/certificates – list all SSL certificates."""
+        raw = self._get('/api/nginx/certificates')
+        if isinstance(raw, dict) and 'data' in raw:
+            return raw['data']
+        if isinstance(raw, list):
+            return raw
+        if isinstance(raw, dict):
+            for k in ('items', 'certificates'):
+                if k in raw and isinstance(raw[k], list):
+                    return raw[k]
+        raise RuntimeError('Unexpected response for certificates: %r' % raw)
+
+    def create_custom_certificate(self, nice_name: str) -> Dict[str, Any]:
+        """Create a placeholder custom certificate record (provider='other')."""
+        return self._post('/api/nginx/certificates', {
+            'nice_name': nice_name,
+            'provider': 'other',
+        })
+
+    def upload_certificate_files(self, cert_id: int, cert_pem: bytes,
+                                  key_pem: bytes, chain_pem: bytes = None):
+        """Upload PEM files to an existing custom certificate record."""
+        url = f"{self.base_url}/api/nginx/certificates/{cert_id}/upload"
+        files = {
+            'certificate': ('cert.pem', cert_pem, 'application/x-pem-file'),
+            'certificate_key': ('privkey.pem', key_pem, 'application/x-pem-file'),
+        }
+        if chain_pem:
+            files['intermediate_certificate'] = ('chain.pem', chain_pem, 'application/x-pem-file')
+        r = self.session.post(url, files=files, timeout=self.timeout)
+        r.raise_for_status()
+        return r.json()
+
+    def download_certificate(self, cert_id: int) -> bytes:
+        """Download certificate files as a ZIP archive."""
+        url = f"{self.base_url}/api/nginx/certificates/{cert_id}/download"
+        r = self.session.get(url, timeout=30)
+        r.raise_for_status()
+        return r.content
+
+    def delete_certificate(self, cert_id: int):
+        url = f"{self.base_url}/api/nginx/certificates/{cert_id}"
         r = self.session.delete(url, timeout=self.timeout)
         r.raise_for_status()
         return r.text

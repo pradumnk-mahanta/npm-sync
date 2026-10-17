@@ -8,7 +8,9 @@ services:
     volumes:
       - ./config.yml:/app/config.yml:ro
     environment:
-      - TZ=America/Bahia
+      - TZ=UTC
+      - PYTHONUNBUFFERED=1
+      # - LOG_LEVEL=info  # debug | info | warning | error
     logging:
       driver: "json-file"
       options:

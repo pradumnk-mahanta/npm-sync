@@ -17,3 +17,21 @@ interval_hours: 12
 mirror: true        # if true, will delete in destination what doesn't exist in source
 dry_run: false      # if true, will only print actions without performing them
 log_level: "info"   # debug | info | warning | error
+
+# Force full sync on every interval run, bypassing smart origin change detection.
+# When false (default), sync is only executed if origin certificates or proxy hosts
+# have changed since the previous sync cycle, saving resources and Nginx reloads.
+# Set to true if you want to enforce reconciliation against destinations every cycle.
+force_sync: false
+
+# Domains to exclude from syncing (exact names or wildcard patterns)
+# Uses shell-style wildcards: * matches everything, ? matches one char
+exclude_domains:
+  # - "internal.example.com"        # exact domain
+  # - "*.local.lan"                 # all subdomains of local.lan
+  # - "staging-*"                   # any domain starting with staging-
+
+# Sync SSL certificates from source to destination
+# Certificates are downloaded from source and re-uploaded as custom certs.
+# Certificate IDs are mapped so proxy hosts reference the correct cert.
+sync_certificates: false

@@ -1,0 +1,2 @@
+# npm-sync test suite
+
