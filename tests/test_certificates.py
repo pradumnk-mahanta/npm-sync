@@ -152,6 +152,14 @@ class TestCertificates(unittest.TestCase):
             timeout=330,
         )
 
+    def test_tls_setting_is_applied_before_login(self):
+        for verify in (True, False, '/certs/local-ca.pem'):
+            with self.subTest(verify=verify), patch.object(
+                NPMClient, 'login', autospec=True,
+                side_effect=lambda client: self.assertEqual(client.session.verify, verify),
+            ):
+                NPMClient('https://destination.example.com', 'user', 'password', tls_verify=verify)
+
     def test_certificate_mirror_preserves_exclusions_and_referenced_certificates(self):
         destination = Mock()
         destination.get_proxy_hosts.return_value = [
@@ -187,7 +195,7 @@ class TestCertificates(unittest.TestCase):
         clients['source'].get_proxy_hosts.return_value = []
         clients['source'].get_certificates.return_value = []
         with patch.object(main, 'shutdown', False), patch.object(main, 'load_config', return_value=config), \
-                patch.object(main, 'NPMClient', side_effect=lambda host, *_: clients[host]), \
+                patch.object(main, 'NPMClient', side_effect=lambda host, *_, **options: clients[host]), \
                 patch.object(main, 'sync_certificates', side_effect=[{1: 10}, {1: 20}, {1: 21}]), \
                 patch.object(main, 'sync_proxy_hosts', side_effect=[None, None, RuntimeError('retry'), None, None]) as hosts, \
                 patch.object(main, 'prune_certificates') as prune, patch.object(main.time, 'sleep') as sleep:

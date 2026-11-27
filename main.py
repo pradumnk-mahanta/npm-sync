@@ -56,7 +56,17 @@ def main():
 
     while not shutdown:
         try:
-            src_client = NPMClient(source['host'], source['username'], source['password'])
+            src_client = NPMClient(
+                source['host'], source['username'], source['password'],
+                tls_verify=source.get('tls_verify', True),
+            )
+        except Exception as e:
+            error(f'Failed to log in to source: {e}')
+            if not shutdown:
+                time.sleep(60)
+            continue
+
+        try:
             src_hosts = src_client.get_proxy_hosts()
         except Exception as e:
             error(f'Failed to fetch source proxy hosts: {e}')
@@ -85,7 +95,10 @@ def main():
                     info(f"Origin unchanged for {dst['host']}. Skipping sync.")
                     continue
 
-                dst_client = NPMClient(dst['host'], dst['username'], dst['password'])
+                dst_client = NPMClient(
+                    dst['host'], dst['username'], dst['password'],
+                    tls_verify=dst.get('tls_verify', True),
+                )
                 cert_id_map = None
                 if sync_certs:
                     cert_id_map = sync_certificates(

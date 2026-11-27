@@ -4,11 +4,13 @@ source:
   host: "http://npm-origin.lan:81"
   username: "admin@example.com"
   password: "changeme"
+  tls_verify: true  # Or an absolute CA bundle path inside the container.
 
 destinations:
   - host: "http://npm-dest.lan:81"
     username: "admin@example.com"
     password: "changeme"
+    tls_verify: true
     # Each destination can override the top-level defaults below.
     mirror: true
     force_sync: false

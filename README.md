@@ -28,6 +28,10 @@ Or use the provided image name in GHCR once published: `ghcr.io/jeffersonraimon/
 
 ## Configuration
 
+### HTTPS and private certificates
+
+Set `tls_verify` under `source` or an individual destination. Verification defaults to `true`. For a private CA or a self-signed certificate, mount the trusted PEM file into the container and set `tls_verify: /certs/npm-ca.pem`. Use the hostname or IP address listed in the certificate. Setting `tls_verify: false` disables certificate and hostname verification for that instance.
+
 ### Destination settings
 
 Each destination can set `exclude_domains`, `sync_certificates`, `force_sync`, and `mirror`. Existing top-level settings serve as defaults for destinations that omit them. A destination's `exclude_domains` replaces the default list. Set it to `[]` to clear inherited exclusions.

@@ -3,12 +3,16 @@ from re import search
 from typing import Any, Dict, List
 
 class NPMClient:
-    def __init__(self, base_url: str, username: str, password: str, timeout: int = 10):
+    def __init__(self, base_url: str, username: str, password: str, timeout: int = 10,
+                 tls_verify: bool | str = True):
         self.base_url = base_url.rstrip('/')
         self.username = username
         self.password = password
         self.timeout = timeout
         self.session = requests.Session()
+        if not isinstance(tls_verify, bool) and not (isinstance(tls_verify, str) and tls_verify.strip()):
+            raise ValueError('tls_verify must be true, false, or a CA bundle path')
+        self.session.verify = tls_verify
         self.token = None
         self.login()
 

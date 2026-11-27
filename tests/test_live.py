@@ -38,6 +38,7 @@ class TestLiveSync(unittest.TestCase):
                 cls.src_cfg['host'],
                 cls.src_cfg['username'],
                 cls.src_cfg['password'],
+                tls_verify=cls.src_cfg.get('tls_verify', True),
             )
         except Exception as e:
             raise unittest.SkipTest(f"Could not connect to source ({cls.src_cfg.get('host')}): {e}")
