@@ -17,24 +17,50 @@ class NPMClient:
         self.login()
 
     def login(self) -> str:
+        if not isinstance(self.username, str) or not self.username.strip():
+            raise ValueError('NPM username must be a non-empty string')
+        if not isinstance(self.password, str) or not self.password:
+            raise ValueError('NPM password must be a non-empty string. Quote numeric passwords in YAML.')
         url = f"{self.base_url}/api/tokens"
-        r = self.session.post(url, json={"identity": self.username, "secret": self.password}, timeout=self.timeout)
-        r.raise_for_status()
-        j = r.json()
-        token = j.get('token') or j.get('data', {}).get('token')
+        r = self.session.post(url, json={"identity": self.username, "secret": self.password},
+                              timeout=self.timeout, allow_redirects=False)
+        try:
+            j = r.json()
+        except ValueError:
+            j = None
+        if not 200 <= r.status_code < 300:
+            api_error = j.get('error') if isinstance(j, dict) else None
+            message = api_error.get('message') if isinstance(api_error, dict) else None
+            if isinstance(message, str):
+                for value in (self.password, self.username):
+                    message = message.replace(value, '[redacted]')
+                detail = ' '.join(message.split())[:240]
+            elif 300 <= r.status_code < 400:
+                detail = 'Login redirected. Configure the final admin URL directly.'
+            else:
+                detail = 'No NPM JSON error message returned. Check the admin URL and destination server logs.'
+            raise RuntimeError(f'NPM login POST /api/tokens failed (HTTP {r.status_code}): {detail}')
+        j = j if isinstance(j, dict) else {}
+        set_cookie = r.headers.get('Set-Cookie', '')
+        if (j.get('requiresTotp') or j.get('requires_2fa')
+                or '__Host-Http-challenge_token=' in set_cookie):
+            raise RuntimeError('NPM login requires interactive two-factor authentication')
+        data = j.get('data')
+        token = j.get('token') or (data.get('token') if isinstance(data, dict) else None)
         if token:
             self.session.headers.update({"Authorization": f"Bearer {token}"})
             self.session.headers.pop("Cookie", None)
             return token
-        set_cookie = r.headers.get('Set-Cookie', '')
-        cookies = search(r'token=([^;]+)', set_cookie)
+        cookies = search(r'(?:^|,\s*)(?:__Host-Http-)?token=([^;,]+)', set_cookie)
         if cookies:
             cookie_token = cookies.group(1)
             self.cookie = f"token={cookie_token}; __Host-Http-token={cookie_token}"
             self.session.headers.update({"Cookie": self.cookie})
             self.session.headers.pop("Authorization", None)
             return self.cookie
-        raise RuntimeError(f'Authentication failed. Failed to obtain token from NPM.')
+        if r.headers.get('Content-Type', '').startswith('text/html'):
+            raise RuntimeError('NPM login returned an HTML page. Check that the admin URL points to the NPM API.')
+        raise RuntimeError('NPM login response did not include an authentication token')
 
     def _get(self, path: str):
         url = f"{self.base_url}{path}"
@@ -107,16 +133,32 @@ class NPMClient:
     def create_letsencrypt_certificate(self, domains, settings, certificate_api):
         """Issue a managed certificate and let NPM maintain its renewal configuration."""
         payload = {'provider': 'letsencrypt', 'domain_names': domains}
+        meta_keys = None
         if certificate_api == 'npmplus':
+            # Released NPMplus versions can still use meta, while newer versions
+            # use top-level npmplus_* fields. Inspect before attempting issuance.
+            try:
+                schema = self._get('/api/schema')
+                for path, operations in schema.get('paths', {}).items():
+                    if path.rstrip('/').endswith('/nginx/certificates'):
+                        properties = operations['post']['requestBody']['content']['application/json']['schema']['properties']
+                        if 'npmplus_dns_provider' not in properties and 'meta' in properties:
+                            meta_keys = properties['meta'].get('properties')
+                        break
+            except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError):
+                pass
+        if certificate_api == 'npmplus' and meta_keys is None:
             for key in ('dns_provider', 'dns_provider_credentials', 'propagation_seconds', 'reuse_key'):
                 if key in settings:
                     payload[f'npmplus_{key}'] = settings[key]
         else:
+            if meta_keys is None:
+                meta_keys = ('dns_challenge', 'dns_provider', 'dns_provider_credentials',
+                             'propagation_seconds', 'key_type')
             payload['meta'] = {
-                key: settings[key] for key in (
-                    'dns_challenge', 'dns_provider', 'dns_provider_credentials',
-                    'propagation_seconds', 'key_type',
-                ) if key in settings
+                key: settings[key] for key in ('dns_challenge', 'dns_provider',
+                    'dns_provider_credentials', 'propagation_seconds', 'key_type', 'reuse_key')
+                if key in settings and key in meta_keys
             }
         # DNS propagation and first-time plugin installation can exceed the normal timeout.
         timeout = max(self.timeout, 300 + settings.get('propagation_seconds', 0))

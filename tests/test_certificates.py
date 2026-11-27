@@ -160,6 +160,56 @@ class TestCertificates(unittest.TestCase):
             ):
                 NPMClient('https://destination.example.com', 'user', 'password', tls_verify=verify)
 
+    def test_npmplus_issuance_uses_meta_when_advertised_by_installed_schema(self):
+        with patch.object(NPMClient, 'login'):
+            client = NPMClient('https://destination.example.com', 'user', 'password')
+        client.session = Mock()
+        client.session.post.return_value.json.return_value = {'id': 42}
+        settings = {
+            'dns_challenge': True, 'dns_provider': 'cloudflare',
+            'dns_provider_credentials': 'example-token', 'propagation_seconds': 30,
+            'reuse_key': True,
+        }
+        request_schema = {'properties': {'meta': {'properties': dict.fromkeys(settings)}}}
+        schema = {'paths': {'/nginx/certificates': {'post': {'requestBody': {
+            'content': {'application/json': {'schema': request_schema}},
+        }}}}}
+        with patch.object(client, '_get', return_value=schema) as get:
+            client.create_letsencrypt_certificate(['example.com'], settings, 'npmplus')
+        get.assert_called_once_with('/api/schema')
+        client.session.post.assert_called_once_with(
+            'https://destination.example.com/api/nginx/certificates',
+            json={'provider': 'letsencrypt', 'domain_names': ['example.com'], 'meta': settings},
+            timeout=330,
+        )
+
+    def test_login_reports_server_validation_error_without_credentials(self):
+        with patch('api.requests.Session') as session:
+            response = session.return_value.post.return_value
+            response.status_code = 400
+            response.json.return_value = {
+                'error': {'message': 'Rejected admin@example.com with example-secret'},
+            }
+            with self.assertRaisesRegex(RuntimeError, r'HTTP 400\): Rejected \[redacted\] with \[redacted\]'):
+                NPMClient('https://destination.example.com', 'admin@example.com', 'example-secret')
+
+    def test_non_json_login_error_identifies_admin_endpoint(self):
+        with patch('api.requests.Session') as session:
+            response = session.return_value.post.return_value
+            response.status_code = 400
+            response.json.side_effect = ValueError
+            with self.assertRaisesRegex(RuntimeError, r'HTTP 400\): No NPM JSON error message'):
+                NPMClient('https://destination.example.com', 'user', 'password')
+
+    def test_npmplus_login_accepts_authentication_cookie(self):
+        with patch('api.requests.Session') as session:
+            response = session.return_value.post.return_value
+            response.status_code = 200
+            response.json.return_value = {}
+            response.headers = {'Set-Cookie': '__Host-Http-token=signed-value; Path=/; Secure; HttpOnly'}
+            client = NPMClient('https://destination.example.com', 'user', 'password')
+            self.assertIn('__Host-Http-token=signed-value', client.cookie)
+
     def test_certificate_mirror_preserves_exclusions_and_referenced_certificates(self):
         destination = Mock()
         destination.get_proxy_hosts.return_value = [

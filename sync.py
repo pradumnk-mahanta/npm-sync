@@ -153,6 +153,8 @@ def challenge_settings(cert):
         settings['key_type'] = meta['key_type']
     if cert.get('npmplus_reuse_key') is not None:
         settings['reuse_key'] = cert['npmplus_reuse_key']
+    elif meta.get('reuse_key') is not None:
+        settings['reuse_key'] = meta['reuse_key']
     return settings
 
 

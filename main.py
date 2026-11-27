@@ -95,10 +95,14 @@ def main():
                     info(f"Origin unchanged for {dst['host']}. Skipping sync.")
                     continue
 
-                dst_client = NPMClient(
-                    dst['host'], dst['username'], dst['password'],
-                    tls_verify=dst.get('tls_verify', True),
-                )
+                try:
+                    dst_client = NPMClient(
+                        dst['host'], dst['username'], dst['password'],
+                        tls_verify=dst.get('tls_verify', True),
+                    )
+                except Exception as e:
+                    warn(f"Failed to log in to destination {dst['host']}: {e}")
+                    continue
                 cert_id_map = None
                 if sync_certs:
                     cert_id_map = sync_certificates(
