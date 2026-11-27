@@ -4,7 +4,7 @@
 
 Features
 - Unidirectional mirror from source → destination(s) for **Proxy Hosts**.
-- **SSL Certificate sync** – downloads certs from source and uploads to destinations; certificate IDs are automatically mapped for proxy hosts.
+- **SSL Certificate sync** – issues renewable Let's Encrypt certificates on destinations, transfers custom PEM files, and maps certificate IDs for proxy hosts.
 - **Domain exclusion** – skip specific domains (or wildcard patterns) during sync.
 - Create, update and delete entries on destination so it matches the source (mirror mode).
 - Multi-target support (one or more destinations).
@@ -28,33 +28,42 @@ Or use the provided image name in GHCR once published: `ghcr.io/jeffersonraimon/
 
 ## Configuration
 
-### Excluding domains
+### Destination settings
 
-Add an `exclude_domains` list to `config.yml`. Patterns use shell-style wildcards (`*` matches everything, `?` matches one character). If **any** domain name on a proxy host matches **any** pattern, the entire host is skipped.
-
-```yaml
-exclude_domains:
-  - "internal.example.com"        # exact domain
-  - "*.local.lan"                 # all subdomains of local.lan
-  - "staging-*"                   # any domain starting with staging-
-```
-
-Exclusions also apply to certificate sync – certificates whose domain names match an excluded pattern will not be synced.
-
-### Syncing certificates
-
-Set `sync_certificates: true` in `config.yml`. Certificates are matched between source and destination by their domain names. New certificates are downloaded from the source (as a ZIP of PEM files) and re-uploaded to the destination as custom certificates. When proxy hosts are synced, their `certificate_id` is automatically translated to the corresponding destination certificate ID.
+Each destination can set `exclude_domains`, `sync_certificates`, `force_sync`, and `mirror`. Existing top-level settings serve as defaults for destinations that omit them. A destination's `exclude_domains` replaces the default list. Set it to `[]` to clear inherited exclusions.
 
 ```yaml
-sync_certificates: true
+destinations:
+  - host: "https://npm-dest.example.com"
+    username: "admin@example.com"
+    password: "changeme"
+    mirror: false
+    force_sync: true
+    sync_certificates: true
+    exclude_domains:
+      - "*.internal.example.com"
+    certificate_api: npm
+    dns_credentials:
+      cloudflare: |
+        dns_cloudflare_api_token = YOUR_TOKEN
 ```
 
-### Smart change detection
+- `exclude_domains` accepts case-insensitive shell-style patterns. If any domain on a host or certificate matches, sync skips that entire entry and mirror preserves it.
+- `sync_certificates` enables certificate reconciliation and maps source certificate IDs to destination IDs. When disabled, existing hosts keep their destination certificate and new hosts start without an assigned certificate.
+- `force_sync` reconciles the destination on every cycle, even when the relevant source configuration is unchanged. The default is `false`.
+- `mirror` removes destination-only proxy hosts and, when certificate sync is enabled, unmatched certificates that are no longer used by proxy hosts. Set `mirror: false` to keep destination-only entries. The default is `true`.
 
-`npm-sync` tracks SHA-256 fingerprints of certificates and proxy hosts on the origin. During periodic runs:
-- If nothing on the origin has changed, the destination sync cycle is skipped completely.
-- If origin certificates change (e.g. Let's Encrypt renewal), certificates are downloaded and updated on the destinations.
-- To bypass fingerprint caching and force a sync on every cycle, add `force_sync: true` to `config.yml`.
+### Renewable certificates
+
+With `sync_certificates: true`, the destination issues its own Let's Encrypt certificate using the source domains and challenge method, including the DNS provider and propagation delay for DNS-01. The destination manages subsequent renewals. Set `certificate_api: npmplus` for an NPMplus destination. The default `npm` uses the standard NPM API.
+
+DNS-01 issuance needs provider credentials. Set `dns_credentials` on each destination when the source API omits the credentials, or to use a different token on that destination. The entry key is the source DNS provider name, such as `cloudflare`. HTTP-01 issuance requires the ACME validation request to reach the destination. [NPM certificate implementation](https://github.com/NginxProxyManager/nginx-proxy-manager/blob/develop/backend/internal/certificate.js) · [NPMplus certificate implementation](https://github.com/ZoeyVid/NPMplus/blob/develop/backend/internal/certificate.js)
+
+Custom certificates still use PEM transfer. If a previous sync imported a Let's Encrypt certificate as a custom certificate, the next sync issues a managed certificate and switches synced proxy hosts to it. The old custom certificate can remain alongside the managed certificate.
+
+### Change detection
+
+Each destination tracks fingerprints of the source entries it syncs. Changes affecting one destination's scope leave the others on their own schedules. Failed destinations retry on the next cycle.
 
 ## Testing
 

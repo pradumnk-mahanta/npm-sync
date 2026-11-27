@@ -9,12 +9,22 @@ destinations:
   - host: "http://npm-dest.lan:81"
     username: "admin@example.com"
     password: "changeme"
+    # Each destination can override the top-level defaults below.
+    mirror: true
+    force_sync: false
+    sync_certificates: false
+    exclude_domains: []
+    certificate_api: npm  # Use npmplus for a destination running NPMplus.
+    # dns_credentials:
+    #   cloudflare: |
+    #     dns_cloudflare_api_token = YOUR_TOKEN
 
 # Interval in hours between sync runs
 interval_hours: 12
 
-# Behavior
+# Defaults for destinations that omit these settings
 mirror: true        # if true, will delete in destination what doesn't exist in source
+# Global options
 dry_run: false      # if true, will only print actions without performing them
 log_level: "info"   # debug | info | warning | error
 
@@ -26,12 +36,13 @@ force_sync: false
 
 # Domains to exclude from syncing (exact names or wildcard patterns)
 # Uses shell-style wildcards: * matches everything, ? matches one char
-exclude_domains:
+exclude_domains: []
   # - "internal.example.com"        # exact domain
   # - "*.local.lan"                 # all subdomains of local.lan
   # - "staging-*"                   # any domain starting with staging-
 
 # Sync SSL certificates from source to destination
-# Certificates are downloaded from source and re-uploaded as custom certs.
+# Let's Encrypt certificates are issued on the destination using the source challenge.
+# Custom certificates are copied as PEM files.
 # Certificate IDs are mapped so proxy hosts reference the correct cert.
 sync_certificates: false

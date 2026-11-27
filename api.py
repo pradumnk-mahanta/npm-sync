@@ -100,6 +100,31 @@ class NPMClient:
             'provider': 'other',
         })
 
+    def create_letsencrypt_certificate(self, domains, settings, certificate_api):
+        """Issue a managed certificate and let NPM maintain its renewal configuration."""
+        payload = {'provider': 'letsencrypt', 'domain_names': domains}
+        if certificate_api == 'npmplus':
+            for key in ('dns_provider', 'dns_provider_credentials', 'propagation_seconds', 'reuse_key'):
+                if key in settings:
+                    payload[f'npmplus_{key}'] = settings[key]
+        else:
+            payload['meta'] = {
+                key: settings[key] for key in (
+                    'dns_challenge', 'dns_provider', 'dns_provider_credentials',
+                    'propagation_seconds', 'key_type',
+                ) if key in settings
+            }
+        # DNS propagation and first-time plugin installation can exceed the normal timeout.
+        timeout = max(self.timeout, 300 + settings.get('propagation_seconds', 0))
+        response = self.session.post(
+            f'{self.base_url}/api/nginx/certificates', json=payload, timeout=timeout
+        )
+        if not response.ok:
+            # Some versions include submitted credentials or Certbot output in errors.
+            raise RuntimeError(f"Let's Encrypt issuance failed (HTTP {response.status_code})")
+        result = response.json()
+        return result.get('data', result)
+
     def upload_certificate_files(self, cert_id: int, cert_pem: bytes,
                                   key_pem: bytes, chain_pem: bytes = None):
         """Upload PEM files to an existing custom certificate record."""

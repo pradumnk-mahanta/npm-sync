@@ -28,7 +28,7 @@ def get_certificates_fingerprint(certs: List[Dict[str, Any]],
                                 exclude_domains: Optional[List[str]] = None) -> str:
     """Generate a stable fingerprint hash of source certificates.
 
-    Captures certificate ID, domain names, expires_on, modified_on, and nice_name.
+    Captures certificate identity, expiration, and challenge settings.
     Excludes certificates matching exclude_domains.
     """
     items = []
@@ -42,6 +42,8 @@ def get_certificates_fingerprint(certs: List[Dict[str, Any]],
             c.get('expires_on'),
             c.get('modified_on'),
             c.get('nice_name'),
+            c.get('provider'),
+            sorted(challenge_settings(c).items()),
         ))
     return hashlib.sha256(repr(items).encode('utf-8')).hexdigest()
 
@@ -85,13 +87,10 @@ def extract_cert_files(zip_bytes: bytes) -> Dict[str, bytes]:
             # e.g. "fullchain72.pem" -> "fullchain", "privkey1.pem" -> "privkey"
             stem = basename.rsplit('.', 1)[0]  # remove extension
 
-            if stem.startswith('cert') or stem.startswith('certificate'):
-                # standalone cert (cert.pem, cert1.pem, certificate.pem)
-                # but NOT certificate_key
-                if not stem.startswith('certificate_key'):
-                    result['cert'] = zf.read(name)
-            elif stem.startswith('privkey') or stem.startswith('key') or stem.startswith('certificate_key'):
+            if stem.startswith(('privkey', 'key', 'certificate_key')):
                 result['key'] = zf.read(name)
+            elif stem.startswith('cert'):
+                result['cert'] = zf.read(name)
             elif stem.startswith('chain') or stem.startswith('intermediate'):
                 result['chain'] = zf.read(name)
             elif stem.startswith('fullchain'):
@@ -139,119 +138,143 @@ def minimal_host_payload(host: Dict[str, Any]) -> Dict[str, Any]:
 
 # ── Certificate sync ──
 
-def sync_certificates(src_client, dst_client,
-                      mirror: bool = True, dry_run: bool = False,
-                      exclude_domains: Optional[List[str]] = None,
-                      src_certs: Optional[List[Dict[str, Any]]] = None) -> Dict[int, int]:
-    """Sync SSL certificates from source → destination.
+def challenge_settings(cert):
+    meta = cert.get('meta') or {}
+    plus_provider = cert.get('npmplus_dns_provider')
+    settings = {'dns_challenge': bool(plus_provider or meta.get('dns_challenge'))}
+    if settings['dns_challenge']:
+        settings['dns_provider'] = plus_provider or meta.get('dns_provider')
+        for key in ('propagation_seconds', 'dns_provider_credentials'):
+            value = cert.get(f'npmplus_{key}') if plus_provider else meta.get(key)
+            if value is not None:
+                settings[key] = value
+        settings.setdefault('propagation_seconds', 0)
+    if meta.get('key_type') is not None:
+        settings['key_type'] = meta['key_type']
+    if cert.get('npmplus_reuse_key') is not None:
+        settings['reuse_key'] = cert['npmplus_reuse_key']
+    return settings
 
-    Certificates are matched by their sorted domain-name set.
-    New certs are downloaded from the source (ZIP) and uploaded to the
-    destination as custom ("other") certificates.
-    If a certificate exists on destination but has renewed on source
-    (different expires_on), the new files are uploaded to update it.
 
-    Returns a mapping  {source_cert_id: destination_cert_id}  so that
-    proxy-host sync can translate certificate references.
-    """
+def certificate_domains(cert):
+    return tuple(sorted({domain.lower() for domain in cert.get('domain_names') or []}))
+
+
+def matches_certificate(source, destination):
+    domains = certificate_domains(destination)
+    return domains == certificate_domains(source) or (
+        (source.get('provider') or 'other') == 'other'
+        and (destination.get('provider') or 'other') == 'other'
+        and bool(source.get('nice_name'))
+        and destination.get('nice_name') == source['nice_name']
+        and set(domains).issubset(certificate_domains(source))
+    )
+
+
+def sync_certificates(src_client, dst_client, mirror=True, dry_run=False,
+                      exclude_domains=None, src_certs=None, certificate_api='npm',
+                      dns_credentials=None):
+    """Reconcile certificates and return a destination-specific ID mapping."""
+    if certificate_api not in ('npm', 'npmplus'):
+        raise ValueError('certificate_api must be npm or npmplus')
     if src_certs is None:
-        info('Fetching source certificates...')
         src_certs = src_client.get_certificates()
-    info(f'Found {len(src_certs)} certificate(s) in source')
-
-    info('Fetching destination certificates...')
     dst_certs = dst_client.get_certificates()
-    info(f'Found {len(dst_certs)} certificate(s) in destination')
-
-    # Map destination certs by canonical domain key
-    dst_cert_map: Dict[tuple, Dict] = {}
-    for c in dst_certs:
-        domains = c.get('domain_names') or []
-        key = tuple(sorted(d.lower() for d in domains))
-        if key:
-            dst_cert_map[key] = c
-
-    id_map: Dict[int, int] = {}
-    src_keys: set = set()
+    excludes = exclude_domains or []
+    id_map = {}
 
     for cert in src_certs:
-        domains = cert.get('domain_names') or []
+        domains = certificate_domains(cert)
+        if not domains or should_exclude(domains, excludes):
+            continue
         nice_name = cert.get('nice_name') or ','.join(domains)
-
-        # Skip certs with no domains (e.g. expired placeholders)
-        key = tuple(sorted(d.lower() for d in domains))
-        if not key:
-            info(f'Skipping certificate with no domains: {nice_name}')
-            continue
-
-        # Apply exclusion filter
-        if exclude_domains and should_exclude(domains, exclude_domains):
-            info(f'Excluding certificate: {nice_name}')
-            continue
-
-        src_keys.add(key)
-        dst_cert = dst_cert_map.get(key)
-
-        if dst_cert is None:
-            # ── Create new certificate on destination ──
-            action_added(f'Certificate: {nice_name}')
-            if not dry_run:
+        provider = cert.get('provider') or 'other'
+        candidates = [
+            dst for dst in dst_certs
+            if (dst.get('provider') or 'other') == provider
+            and not should_exclude(certificate_domains(dst), excludes)
+            and matches_certificate(cert, dst)
+        ]
+        if provider == 'letsencrypt':
+            settings = challenge_settings(cert)
+            method_keys = {'dns_challenge', 'dns_provider', 'propagation_seconds'}
+            method_keys.add('reuse_key' if certificate_api == 'npmplus' else 'key_type')
+            matching = None
+            for candidate in candidates:
+                existing_settings = challenge_settings(candidate)
+                if all(existing_settings.get(key) == settings[key] for key in method_keys & settings.keys()):
+                    matching = candidate
+                    break
+            if matching is None:
+                action_added(f"Let's Encrypt certificate ({settings.get('dns_provider') or 'HTTP-01'}): {nice_name}")
+                if dry_run:
+                    continue
+                if settings['dns_challenge']:
+                    dns_provider = settings['dns_provider']
+                    credentials = (dns_credentials or {}).get(dns_provider) or settings.get('dns_provider_credentials')
+                    if not dns_provider or not credentials or not credentials.strip():
+                        raise RuntimeError(f'Missing DNS provider or credentials for {nice_name}. Configure dns_credentials on the destination.')
+                    settings['dns_provider_credentials'] = credentials
+                matching = dst_client.create_letsencrypt_certificate(list(domains), settings, certificate_api)
+                dst_certs.append(matching)
+            id_map[cert['id']] = matching['id']
+        elif provider == 'other':
+            matching = next(iter(candidates), None)
+            if matching is None:
+                action_added(f'Certificate: {nice_name}')
+            elif cert.get('expires_on') != matching.get('expires_on'):
+                action_updated(f'Certificate: {nice_name}')
+            if not dry_run and (matching is None or cert.get('expires_on') != matching.get('expires_on')):
+                files = extract_cert_files(src_client.download_certificate(cert['id']))
+                if 'cert' not in files or 'key' not in files:
+                    raise RuntimeError(f'Could not extract certificate and key for {nice_name}')
+                created = matching is None
+                if created:
+                    matching = dst_client.create_custom_certificate(nice_name)
                 try:
-                    zip_bytes = src_client.download_certificate(cert['id'])
-                    files = extract_cert_files(zip_bytes)
-                    if 'cert' not in files or 'key' not in files:
-                        warn(f'Could not extract cert/key for "{nice_name}", skipping')
-                        continue
-
-                    new_cert = dst_client.create_custom_certificate(nice_name)
-                    new_id = new_cert.get('id') if isinstance(new_cert, dict) else None
-                    if not new_id:
-                        warn(f'Failed to create certificate record for "{nice_name}"')
-                        continue
-
+                    cert_pem, chain_pem = files['cert'], files.get('chain')
+                    if certificate_api == 'npmplus' and chain_pem:
+                        if chain_pem.strip() not in cert_pem:
+                            cert_pem = cert_pem.rstrip() + b'\n' + chain_pem
+                        chain_pem = None
                     dst_client.upload_certificate_files(
-                        new_id, files['cert'], files['key'], files.get('chain')
+                        matching['id'], cert_pem, files['key'], chain_pem
                     )
-                    id_map[cert['id']] = new_id
-                except Exception as e:
-                    warn(f'Failed to sync certificate "{nice_name}": {e}')
+                except Exception:
+                    if created:
+                        dst_client.delete_certificate(matching['id'])
+                    raise
+                if created:
+                    matching.update(domain_names=list(domains), expires_on=cert.get('expires_on'))
+                    dst_certs.append(matching)
+            if matching is not None:
+                id_map[cert['id']] = matching['id']
         else:
-            # ── Certificate already exists on destination ──
-            id_map[cert['id']] = dst_cert['id']
-            src_expiry = cert.get('expires_on')
-            dst_expiry = dst_cert.get('expires_on')
+            warn(f'Skipping unsupported certificate provider {provider} for {nice_name}')
 
-            # Check if source certificate was renewed or updated
-            if src_expiry and dst_expiry and src_expiry != dst_expiry:
-                action_updated(f'Certificate (renewed): {nice_name} [{dst_expiry} -> {src_expiry}]')
-                if not dry_run:
-                    try:
-                        zip_bytes = src_client.download_certificate(cert['id'])
-                        files = extract_cert_files(zip_bytes)
-                        if 'cert' in files and 'key' in files:
-                            dst_client.upload_certificate_files(
-                                dst_cert['id'], files['cert'], files['key'], files.get('chain')
-                            )
-                        else:
-                            warn(f'Could not extract cert/key for renewal of "{nice_name}"')
-                    except Exception as e:
-                        warn(f'Failed to update certificate files for "{nice_name}": {e}')
-            else:
-                info(f'Certificate up-to-date: {nice_name}')
-
-    # Mirror: remove destination certs that don't exist on source
     if mirror:
-        for key, c in dst_cert_map.items():
-            if key not in src_keys:
-                nice_name = c.get('nice_name') or ','.join(c.get('domain_names', []))
-                action_deleted(f'Certificate: {nice_name}')
-                if not dry_run:
-                    try:
-                        dst_client.delete_certificate(c['id'])
-                    except Exception as e:
-                        warn(f'Failed to delete certificate {c.get("id")}: {e}')
-
+        prune_certificates(dst_client, src_certs, excludes, dry_run)
     return id_map
+
+
+def prune_certificates(dst_client, src_certs, exclude_domains, dry_run=False):
+    """Remove unmatched certificates after proxy hosts have been reconciled."""
+    in_use = {
+        int(host.get(field) or 0)
+        for host in dst_client.get_proxy_hosts()
+        for field in ('certificate_id', 'npmplus_mtls_certificate_id')
+    }
+    for cert in dst_client.get_certificates():
+        if cert.get('provider') not in (None, 'other', 'letsencrypt'):
+            continue
+        domains = certificate_domains(cert)
+        if not domains or cert['id'] in in_use or should_exclude(domains, exclude_domains):
+            continue
+        if any(matches_certificate(source, cert) for source in src_certs):
+            continue
+        action_deleted(f"Certificate: {cert.get('nice_name') or ','.join(domains)}")
+        if not dry_run:
+            dst_client.delete_certificate(cert['id'])
 
 
 # ── Proxy-host sync ──
@@ -293,10 +316,11 @@ def sync_proxy_hosts(src_client, dst_client,
         payload = minimal_host_payload(host)
 
         # Translate certificate_id using the mapping from cert sync
-        if cert_id_map is not None:
-            src_cert_id = int(host.get('certificate_id') or 0)
-            if src_cert_id > 0:
-                payload['certificate_id'] = cert_id_map.get(src_cert_id, 0)
+        destination_cert_id = int((dst_existing or {}).get('certificate_id') or 0)
+        if cert_id_map is None:
+            payload['certificate_id'] = destination_cert_id
+        elif payload['certificate_id']:
+            payload['certificate_id'] = cert_id_map.get(payload['certificate_id'], destination_cert_id)
 
         if dst_existing is None:
             action_added(' '.join(names))
@@ -309,7 +333,7 @@ def sync_proxy_hosts(src_client, dst_client,
                         if attempt < 2 and ('502' in str(e) or '504' in str(e) or 'timeout' in str(e).lower()):
                             time.sleep(1.5)
                             continue
-                        warn(f"Failed to create {' '.join(names)}: {e}")
+                        raise
                 time.sleep(0.3)
         else:
             # Compare relevant fields; if different, update
@@ -326,7 +350,7 @@ def sync_proxy_hosts(src_client, dst_client,
                             if attempt < 2 and ('502' in str(e) or '504' in str(e) or 'timeout' in str(e).lower()):
                                 time.sleep(1.5)
                                 continue
-                            warn(f"Failed to update {' '.join(names)}: {e}")
+                            raise
                     time.sleep(0.3)
             else:
                 info('Unchanged: ' + ','.join(names))
@@ -341,7 +365,4 @@ def sync_proxy_hosts(src_client, dst_client,
                     continue
                 action_deleted(','.join(names))
                 if not dry_run:
-                    try:
-                        dst_client.delete_proxy_host(h.get('id'))
-                    except Exception as e:
-                        warn(f'Failed to delete {h.get("id")}: {e}')
+                    dst_client.delete_proxy_host(h.get('id'))

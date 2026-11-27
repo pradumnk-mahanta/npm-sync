@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import Mock, patch
 import io
 import zipfile
 import sys, os
@@ -8,7 +9,11 @@ from sync import (
     extract_cert_files,
     get_certificates_fingerprint,
     get_hosts_fingerprint,
+    prune_certificates,
+    sync_certificates,
 )
+from api import NPMClient
+import main
 
 class TestCertificates(unittest.TestCase):
     def _create_zip(self, file_dict):
@@ -97,6 +102,111 @@ class TestCertificates(unittest.TestCase):
         fp1 = get_hosts_fingerprint(hosts_v1)
         fp2 = get_hosts_fingerprint(hosts_v2)
         self.assertNotEqual(fp1, fp2)
+
+    def test_managed_dns_certificate_replaces_custom_mapping_and_is_reused(self):
+        source = Mock()
+        destination = Mock()
+        domains = ['example.com', '*.example.com']
+        method = {'dns_challenge': True, 'dns_provider': 'cloudflare', 'propagation_seconds': 30}
+        original = {'id': 7, 'provider': 'letsencrypt', 'domain_names': domains, 'meta': method}
+        legacy = {'id': 20, 'provider': 'other', 'domain_names': domains}
+        managed = {**original, 'id': 42}
+        destination.get_certificates.side_effect = [[legacy], [legacy, managed]]
+        destination.create_letsencrypt_certificate.return_value = managed
+        credentials = {'cloudflare': 'dns_cloudflare_api_token = example'}
+
+        for _ in range(2):
+            result = sync_certificates(
+                source, destination, mirror=False, src_certs=[original], dns_credentials=credentials
+            )
+            self.assertEqual(result, {7: 42})
+        destination.create_letsencrypt_certificate.assert_called_once_with(
+            sorted(domains), {**method, 'dns_provider_credentials': credentials['cloudflare']}, 'npm'
+        )
+        source.download_certificate.assert_not_called()
+
+    def test_missing_dns_credentials_does_not_import_a_custom_certificate(self):
+        destination = Mock()
+        destination.get_certificates.return_value = []
+        cert = {'id': 7, 'provider': 'letsencrypt', 'domain_names': ['example.com'],
+                'meta': {'dns_challenge': True, 'dns_provider': 'cloudflare'}}
+        with self.assertRaisesRegex(RuntimeError, 'Configure dns_credentials'):
+            sync_certificates(Mock(), destination, src_certs=[cert])
+        destination.create_custom_certificate.assert_not_called()
+        destination.create_letsencrypt_certificate.assert_not_called()
+
+    def test_npmplus_payload_uses_top_level_dns_fields(self):
+        with patch.object(NPMClient, 'login'):
+            client = NPMClient('https://destination.example.com', 'user', 'password')
+        client.session = Mock()
+        client.session.post.return_value.json.return_value = {'id': 42}
+        client.create_letsencrypt_certificate(['example.com'], {
+            'dns_challenge': True, 'dns_provider': 'cloudflare',
+            'propagation_seconds': 30, 'dns_provider_credentials': 'example-token',
+        }, 'npmplus')
+        client.session.post.assert_called_once_with(
+            'https://destination.example.com/api/nginx/certificates',
+            json={'provider': 'letsencrypt', 'domain_names': ['example.com'],
+                  'npmplus_dns_provider': 'cloudflare', 'npmplus_propagation_seconds': 30,
+                  'npmplus_dns_provider_credentials': 'example-token'},
+            timeout=330,
+        )
+
+    def test_certificate_mirror_preserves_exclusions_and_referenced_certificates(self):
+        destination = Mock()
+        destination.get_proxy_hosts.return_value = [
+            {'domain_names': ['private.internal.example.com'], 'certificate_id': 2},
+        ]
+        destination.get_certificates.return_value = [
+            {'id': 1, 'domain_names': ['excluded.internal.example.com']},
+            {'id': 2, 'domain_names': ['shared.example.com']},
+            {'id': 3, 'domain_names': ['obsolete.example.com']},
+            {'id': 4, 'domain_names': ['active.example.com']},
+        ]
+        prune_certificates(
+            destination, [{'id': 10, 'domain_names': ['active.example.com']}],
+            ['*.internal.example.com'],
+        )
+        destination.delete_certificate.assert_called_once_with(3)
+
+    def test_destinations_apply_overrides_and_retry_independently(self):
+        def instance(host, **settings):
+            return {'host': host, 'username': 'user', 'password': 'password', **settings}
+
+        config = {
+            'source': instance('source'),
+            'destinations': [
+                instance('first'), instance('second', mirror=False, force_sync=True, exclude_domains=[]),
+                instance('third', sync_certificates=False),
+            ],
+            'sync_certificates': True,
+            'exclude_domains': ['excluded.example.com'],
+            'interval_hours': 1,
+        }
+        clients = {name: Mock() for name in ('source', 'first', 'second', 'third')}
+        clients['source'].get_proxy_hosts.return_value = []
+        clients['source'].get_certificates.return_value = []
+        with patch.object(main, 'shutdown', False), patch.object(main, 'load_config', return_value=config), \
+                patch.object(main, 'NPMClient', side_effect=lambda host, *_: clients[host]), \
+                patch.object(main, 'sync_certificates', side_effect=[{1: 10}, {1: 20}, {1: 21}]), \
+                patch.object(main, 'sync_proxy_hosts', side_effect=[None, None, RuntimeError('retry'), None, None]) as hosts, \
+                patch.object(main, 'prune_certificates') as prune, patch.object(main.time, 'sleep') as sleep:
+            def stop_after_two_cycles(_):
+                if sleep.call_count == 721:
+                    main.shutdown = True
+
+            sleep.side_effect = stop_after_two_cycles
+            main.main()
+        calls = hosts.call_args_list
+        self.assertEqual([call.args[1] for call in calls], [
+            clients[name] for name in ('first', 'second', 'third', 'second', 'third')
+        ])
+        self.assertEqual([call.kwargs['cert_id_map'] for call in calls], [{1: 10}, {1: 20}, None, {1: 21}, None])
+        self.assertEqual(calls[0].kwargs['exclude_domains'], ['excluded.example.com'])
+        self.assertEqual(calls[1].kwargs['exclude_domains'], [])
+        self.assertFalse(calls[1].kwargs['mirror'])
+        prune.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()
