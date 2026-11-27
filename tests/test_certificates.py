@@ -135,6 +135,18 @@ class TestCertificates(unittest.TestCase):
         destination.create_custom_certificate.assert_not_called()
         destination.create_letsencrypt_certificate.assert_not_called()
 
+    def test_npmplus_reuses_certificate_when_disabled_key_reuse_is_omitted(self):
+        destination = Mock()
+        existing = {'id': 42, 'provider': 'letsencrypt', 'domain_names': ['example.com'],
+                    'meta': {'dns_challenge': True, 'dns_provider': 'cloudflare'}}
+        destination.get_certificates.return_value = [existing]
+        source = {**existing, 'id': 7, 'meta': {**existing['meta'], 'reuse_key': False}}
+        mapping = sync_certificates(
+            Mock(), destination, mirror=False, src_certs=[source], certificate_api='npmplus'
+        )
+        self.assertEqual(mapping, {7: 42})
+        destination.create_letsencrypt_certificate.assert_not_called()
+
     def test_npmplus_payload_uses_top_level_dns_fields(self):
         with patch.object(NPMClient, 'login'):
             client = NPMClient('https://destination.example.com', 'user', 'password')
@@ -244,10 +256,12 @@ class TestCertificates(unittest.TestCase):
         clients = {name: Mock() for name in ('source', 'first', 'second', 'third')}
         clients['source'].get_proxy_hosts.return_value = []
         clients['source'].get_certificates.return_value = []
+        logs = []
         with patch.object(main, 'shutdown', False), patch.object(main, 'load_config', return_value=config), \
                 patch.object(main, 'NPMClient', side_effect=lambda host, *_, **options: clients[host]), \
                 patch.object(main, 'sync_certificates', side_effect=[{1: 10}, {1: 20}, {1: 21}]), \
                 patch.object(main, 'sync_proxy_hosts', side_effect=[None, None, RuntimeError('retry'), None, None]) as hosts, \
+                patch.object(main, 'info', side_effect=logs.append), patch.object(main, 'warn', side_effect=logs.append), \
                 patch.object(main, 'prune_certificates') as prune, patch.object(main.time, 'sleep') as sleep:
             def stop_after_two_cycles(_):
                 if sleep.call_count == 721:
@@ -264,6 +278,11 @@ class TestCertificates(unittest.TestCase):
         self.assertEqual(calls[1].kwargs['exclude_domains'], [])
         self.assertFalse(calls[1].kwargs['mirror'])
         prune.assert_called_once()
+        self.assertEqual([line.split(' (')[0] for line in logs if ' summary ' in line][:3], [
+            'Destination 1/3 first summary', 'Destination 2/3 second summary', 'Destination 3/3 third summary',
+        ])
+        self.assertTrue(any('third summary (sync) failed' in line for line in logs))
+        self.assertTrue(any('first summary (sync) skipped (source unchanged)' in line for line in logs))
 
 
 if __name__ == '__main__':

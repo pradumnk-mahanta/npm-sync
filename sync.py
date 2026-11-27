@@ -3,8 +3,9 @@ import hashlib
 import io
 import time
 import zipfile
+from collections import Counter
 from typing import List, Dict, Any, Optional
-from utils import info, action_added, action_updated, action_deleted, warn
+from utils import debug, info, action_added, action_updated, action_deleted, warn
 
 
 # ── Helpers ──
@@ -175,7 +176,7 @@ def matches_certificate(source, destination):
 
 def sync_certificates(src_client, dst_client, mirror=True, dry_run=False,
                       exclude_domains=None, src_certs=None, certificate_api='npm',
-                      dns_credentials=None):
+                      dns_credentials=None, counts=None):
     """Reconcile certificates and return a destination-specific ID mapping."""
     if certificate_api not in ('npm', 'npmplus'):
         raise ValueError('certificate_api must be npm or npmplus')
@@ -183,11 +184,13 @@ def sync_certificates(src_client, dst_client, mirror=True, dry_run=False,
         src_certs = src_client.get_certificates()
     dst_certs = dst_client.get_certificates()
     excludes = exclude_domains or []
+    counts = Counter() if counts is None else counts
     id_map = {}
 
     for cert in src_certs:
         domains = certificate_domains(cert)
         if not domains or should_exclude(domains, excludes):
+            counts['skipped'] += 1
             continue
         nice_name = cert.get('nice_name') or ','.join(domains)
         provider = cert.get('provider') or 'other'
@@ -204,12 +207,15 @@ def sync_certificates(src_client, dst_client, mirror=True, dry_run=False,
             matching = None
             for candidate in candidates:
                 existing_settings = challenge_settings(candidate)
+                # NPMplus can omit the field when key reuse is disabled.
+                existing_settings.setdefault('reuse_key', False)
                 if all(existing_settings.get(key) == settings[key] for key in method_keys & settings.keys()):
                     matching = candidate
                     break
             if matching is None:
                 action_added(f"Let's Encrypt certificate ({settings.get('dns_provider') or 'HTTP-01'}): {nice_name}")
                 if dry_run:
+                    counts['added'] += 1
                     continue
                 if settings['dns_challenge']:
                     dns_provider = settings['dns_provider']
@@ -219,14 +225,20 @@ def sync_certificates(src_client, dst_client, mirror=True, dry_run=False,
                     settings['dns_provider_credentials'] = credentials
                 matching = dst_client.create_letsencrypt_certificate(list(domains), settings, certificate_api)
                 dst_certs.append(matching)
+                counts['added'] += 1
+            else:
+                counts['unchanged'] += 1
             id_map[cert['id']] = matching['id']
         elif provider == 'other':
             matching = next(iter(candidates), None)
+            change = None
             if matching is None:
+                change = 'added'
                 action_added(f'Certificate: {nice_name}')
             elif cert.get('expires_on') != matching.get('expires_on'):
+                change = 'updated'
                 action_updated(f'Certificate: {nice_name}')
-            if not dry_run and (matching is None or cert.get('expires_on') != matching.get('expires_on')):
+            if not dry_run and change:
                 files = extract_cert_files(src_client.download_certificate(cert['id']))
                 if 'cert' not in files or 'key' not in files:
                     raise RuntimeError(f'Could not extract certificate and key for {nice_name}')
@@ -249,17 +261,19 @@ def sync_certificates(src_client, dst_client, mirror=True, dry_run=False,
                 if created:
                     matching.update(domain_names=list(domains), expires_on=cert.get('expires_on'))
                     dst_certs.append(matching)
+            counts[change or 'unchanged'] += 1
             if matching is not None:
                 id_map[cert['id']] = matching['id']
         else:
+            counts['skipped'] += 1
             warn(f'Skipping unsupported certificate provider {provider} for {nice_name}')
 
     if mirror:
-        prune_certificates(dst_client, src_certs, excludes, dry_run)
+        prune_certificates(dst_client, src_certs, excludes, dry_run, counts=counts)
     return id_map
 
 
-def prune_certificates(dst_client, src_certs, exclude_domains, dry_run=False):
+def prune_certificates(dst_client, src_certs, exclude_domains, dry_run=False, counts=None):
     """Remove unmatched certificates after proxy hosts have been reconciled."""
     in_use = {
         int(host.get(field) or 0)
@@ -277,6 +291,8 @@ def prune_certificates(dst_client, src_certs, exclude_domains, dry_run=False):
         action_deleted(f"Certificate: {cert.get('nice_name') or ','.join(domains)}")
         if not dry_run:
             dst_client.delete_certificate(cert['id'])
+        if counts is not None:
+            counts['deleted'] += 1
 
 
 # ── Proxy-host sync ──
@@ -285,7 +301,8 @@ def sync_proxy_hosts(src_client, dst_client,
                      mirror: bool = True, dry_run: bool = False,
                      exclude_domains: Optional[List[str]] = None,
                      cert_id_map: Optional[Dict[int, int]] = None,
-                     src_hosts: Optional[List[Dict[str, Any]]] = None):
+                     src_hosts: Optional[List[Dict[str, Any]]] = None, counts=None):
+    counts = Counter() if counts is None else counts
     if src_hosts is None:
         info('Fetching source proxy hosts...')
         src_hosts = src_client.get_proxy_hosts()
@@ -309,6 +326,7 @@ def sync_proxy_hosts(src_client, dst_client,
 
         # Apply exclusion filter
         if exclude_domains and should_exclude(names, exclude_domains):
+            counts['skipped'] += 1
             info(f'Excluding: {",".join(names)}')
             continue
 
@@ -337,6 +355,7 @@ def sync_proxy_hosts(src_client, dst_client,
                             continue
                         raise
                 time.sleep(0.3)
+            counts['added'] += 1
         else:
             # Compare relevant fields; if different, update
             # Use minimal payload for comparison
@@ -354,8 +373,10 @@ def sync_proxy_hosts(src_client, dst_client,
                                 continue
                             raise
                     time.sleep(0.3)
+                counts['updated'] += 1
             else:
-                info('Unchanged: ' + ','.join(names))
+                counts['unchanged'] += 1
+                debug('Unchanged: ' + ','.join(names))
 
     # Mirror: delete hosts in dst that are not in src
     if mirror:
@@ -368,3 +389,4 @@ def sync_proxy_hosts(src_client, dst_client,
                 action_deleted(','.join(names))
                 if not dry_run:
                     dst_client.delete_proxy_host(h.get('id'))
+                counts['deleted'] += 1

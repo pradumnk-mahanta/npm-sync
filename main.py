@@ -1,4 +1,5 @@
 import time, os, sys, signal
+from collections import Counter
 import yaml
 from api import NPMClient
 from sync import (
@@ -26,6 +27,11 @@ def load_config(path='config.yml'):
         sys.exit(1)
     with open(cfg_path, 'r') as f:
         return yaml.safe_load(f)
+
+
+def format_counts(counts):
+    return ', '.join(f'{counts[action]} {action}'
+                     for action in ('added', 'updated', 'deleted', 'unchanged', 'skipped'))
 
 def main():
     cfg = load_config()
@@ -82,17 +88,25 @@ def main():
                 warn(f'Failed to fetch source certificates: {e}')
 
         for index, dst in enumerate(destinations):
+            label = f"Destination {index + 1}/{len(destinations)} {dst['host']}"
+            sync_certs = dst['sync_certificates']
+            host_counts = Counter()
+            cert_counts = Counter()
+            mode = 'dry run' if dry_run else 'sync'
+            status = 'completed'
+            info(f'{label} starting {mode} (mirror={dst["mirror"]}, certificates={sync_certs}, '
+                 f'force_sync={dst["force_sync"]})')
             try:
                 excludes = dst['exclude_domains'] or []
-                sync_certs = dst['sync_certificates']
                 if sync_certs and src_certs is None:
+                    status = 'skipped (source certificates unavailable)'
                     continue
                 fingerprint = (
                     get_hosts_fingerprint(src_hosts, excludes),
                     get_certificates_fingerprint(src_certs, excludes) if sync_certs else None,
                 )
                 if not dst['force_sync'] and last_fingerprints.get(index) == fingerprint:
-                    info(f"Origin unchanged for {dst['host']}. Skipping sync.")
+                    status = 'skipped (source unchanged)'
                     continue
 
                 try:
@@ -101,7 +115,8 @@ def main():
                         tls_verify=dst.get('tls_verify', True),
                     )
                 except Exception as e:
-                    warn(f"Failed to log in to destination {dst['host']}: {e}")
+                    status = 'failed (login)'
+                    warn(f"{label} could not log in: {e}")
                     continue
                 cert_id_map = None
                 if sync_certs:
@@ -110,17 +125,25 @@ def main():
                         exclude_domains=excludes, src_certs=src_certs,
                         certificate_api=dst.get('certificate_api', 'npm'),
                         dns_credentials=dst.get('dns_credentials'),
+                        counts=cert_counts,
                     )
                 sync_proxy_hosts(
                     src_client, dst_client, mirror=dst['mirror'], dry_run=dry_run,
                     exclude_domains=excludes, cert_id_map=cert_id_map, src_hosts=src_hosts,
+                    counts=host_counts,
                 )
                 if sync_certs and dst['mirror']:
-                    prune_certificates(dst_client, src_certs, excludes, dry_run)
+                    prune_certificates(dst_client, src_certs, excludes, dry_run, counts=cert_counts)
                 if not dry_run:
                     last_fingerprints[index] = fingerprint
             except Exception as e:
-                warn(f"Sync error for {dst['host']}: {e}")
+                status = 'failed'
+                warn(f'{label} sync error: {e}')
+            finally:
+                cert_summary = format_counts(cert_counts) if sync_certs else 'disabled'
+                log = warn if status.startswith('failed') else info
+                log(f'{label} summary ({mode}) {status}. '
+                    f'Proxy hosts: {format_counts(host_counts)}. Certificates: {cert_summary}.')
 
         # Sleep until next run OR break if shutdown requested
         for _ in range(int(interval/5)):
